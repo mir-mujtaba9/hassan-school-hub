@@ -1,6 +1,8 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAppContext } from '@/context/AppContext';
+import { useDebouncedValue } from '@/hooks/use-debounced-value';
+import { API_BASE_URL as API_URL, ApiFee, FeeRow, NETWORK_ERROR, apiErrorMessage, authHeaders, formatBalance, latestBalance, readJson, toFeeRow } from '@/lib/api';
 import { Student, formatRs, formatDate } from '@/data/students';
 import { Eye, Pencil, Trash2, Search, Plus, X, ChevronLeft, ChevronRight, Users, UserCheck, UserX, UserPlus } from 'lucide-react';
 
@@ -11,15 +13,6 @@ type ClassOption = {
   id: string;
   name: string;
 };
-
-function useDebouncedValue<T>(value: T, delayMs = 300) {
-  const [debounced, setDebounced] = React.useState(value);
-  React.useEffect(() => {
-    const t = window.setTimeout(() => setDebounced(value), delayMs);
-    return () => window.clearTimeout(t);
-  }, [value, delayMs]);
-  return debounced;
-}
 
 type StudentsPagination = {
   page: number;
@@ -107,7 +100,7 @@ function mapApiStudentToStudent(item: any, index: number): Student {
 }
 
 const StudentsList: React.FC = () => {
-  const { setStudents, feeRecords, userRole, authToken } = useAppContext();
+  const { setStudents, userRole, authToken } = useAppContext();
   const navigate = useNavigate();
   const isAdmin = userRole === 'admin';
   const isAccountant = userRole === 'accountant';
@@ -121,6 +114,11 @@ const StudentsList: React.FC = () => {
   const [deleteTarget, setDeleteTarget] = useState<Student | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [leaveForm, setLeaveForm] = useState({ date: new Date().toISOString().split('T')[0], reason: '' });
+  // Fee history of the student open in the drawer, loaded from the server.
+  const [feeHistory, setFeeHistory] = useState<FeeRow[]>([]);
+  const [isFeeHistoryLoading, setIsFeeHistoryLoading] = useState(false);
+  const [feeHistoryError, setFeeHistoryError] = useState<string | null>(null);
   const [classes, setClasses] = useState<ClassOption[]>([]);
 
   const [rows, setRows] = useState<Student[]>([]);
@@ -295,41 +293,72 @@ const StudentsList: React.FC = () => {
     setIsDeleting(true);
 
     try {
-      const headers: HeadersInit = {};
-      if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
 
-      const response = await fetch(`${import.meta.env.VITE_API_URL}/students/${student.id}`, {
-        method: 'DELETE',
-        headers,
+      const response = await fetch(`${API_URL}/students/${student.id}`, {
+        method: 'DELETE', // the server marks the student as Left; fee history is kept
+        headers: authHeaders(authToken, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ leaving_date: leaveForm.date || undefined, leaving_reason: leaveForm.reason.trim() || undefined }),
       });
 
       if (!response.ok) {
-        let message = 'Failed to delete student';
-        try {
-          const errorData = await response.json();
-          if (typeof errorData?.message === 'string') {
-            message = errorData.message;
-          }
-        } catch {
-          // ignore parse error
-        }
-        setDeleteError(message);
+        setDeleteError(await apiErrorMessage(response, 'Failed to update student status'));
         return;
       }
 
-      setStudents(prev => prev.filter(s => s.id !== student.id));
-      setRows(prev => prev.filter(s => s.id !== student.id));
+      const data = await readJson<{ student?: { leaving_date?: string; leaving_reason?: string } }>(response);
+      const markLeft = (s: Student): Student => s.id === student.id
+        ? { ...s, status: 'Left', leavingDate: data.student?.leaving_date ?? leaveForm.date, leavingReason: data.student?.leaving_reason ?? leaveForm.reason }
+        : s;
+      setStudents(prev => prev.map(markLeft));
+      setRows(prev => (statusFilter === 'Active' ? prev.filter(s => s.id !== student.id) : prev.map(markLeft)));
       setDeleteTarget(null);
     } catch (err) {
-      setDeleteError('Unable to delete student from server. Please try again.');
+      setDeleteError(NETWORK_ERROR);
     } finally {
       setIsDeleting(false);
     }
   };
 
-  const studentFeeHistory = (studentId: string) => feeRecords.filter(r => r.studentId === studentId);
-  const totalPaid = (studentId: string) => feeRecords.filter(r => r.studentId === studentId).reduce((sum, r) => sum + r.paidAmount, 0);
-  const totalBalance = (studentId: string) => feeRecords.filter(r => r.studentId === studentId).reduce((sum, r) => sum + r.balanceRemaining, 0);
+  useEffect(() => {
+    if (!viewStudent) {
+      setFeeHistory([]);
+      return;
+    }
+    const controller = new AbortController();
+    (async () => {
+      setIsFeeHistoryLoading(true);
+      setFeeHistoryError(null);
+      try {
+        const response = await fetch(`${API_URL}/fees?studentId=${encodeURIComponent(viewStudent.id)}`, {
+          signal: controller.signal,
+          headers: authHeaders(authToken),
+        });
+        if (!response.ok) {
+          setFeeHistoryError(await apiErrorMessage(response, 'Could not load fee history'));
+          setFeeHistory([]);
+          return;
+        }
+        const data = await readJson<{ data?: ApiFee[] }>(response);
+        setFeeHistory((data.data ?? []).map(toFeeRow).filter((r): r is FeeRow => r !== null));
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError') return;
+        setFeeHistoryError('Could not reach the server to load fee history.');
+      } finally {
+        if (!controller.signal.aborted) setIsFeeHistoryLoading(false);
+      }
+    })();
+    return () => controller.abort();
+  }, [viewStudent, authToken]);
+
+  const currentYear = new Date().getFullYear();
+  const paidThisYear = feeHistory.filter(r => r.year === currentYear).reduce((sum, r) => sum + r.paidAmount, 0);
+  // Balances carry forward, so the current position is the latest month's balance.
+  const currentBalance = latestBalance(feeHistory);
+  const openLeaveDialog = (s: Student) => {
+    setDeleteError(null);
+    setLeaveForm({ date: new Date().toISOString().split('T')[0], reason: '' });
+    setDeleteTarget(s);
+  };
 
   const statCards = [
     { label: 'Total Students', value: stats.total, icon: Users, color: 'bg-primary/10 text-primary' },
@@ -412,8 +441,8 @@ const StudentsList: React.FC = () => {
                 <th className="text-left px-4 py-3 font-medium text-muted-foreground">Student Name</th>
                 <th className="text-left px-4 py-3 font-medium text-muted-foreground">Father Name</th>
                 <th className="text-left px-4 py-3 font-medium text-muted-foreground">Class</th>
-                <th className="text-left px-4 py-3 font-medium text-muted-foreground">Monthly Fee</th>
-                <th className="text-left px-4 py-3 font-medium text-muted-foreground">Discount</th>
+                {!isTeacher && <th className="text-left px-4 py-3 font-medium text-muted-foreground">Monthly Fee</th>}
+                {!isTeacher && <th className="text-left px-4 py-3 font-medium text-muted-foreground">Discount</th>}
                 <th className="text-left px-4 py-3 font-medium text-muted-foreground">Contact</th>
                 <th className="text-left px-4 py-3 font-medium text-muted-foreground">Address</th>
                 <th className="text-left px-4 py-3 font-medium text-muted-foreground">Status</th>
@@ -423,7 +452,7 @@ const StudentsList: React.FC = () => {
             <tbody>
               {paged.length === 0 ? (
                 <tr>
-                  <td colSpan={10} className="px-4 py-12 text-center">
+                  <td colSpan={isTeacher ? 8 : 10} className="px-4 py-12 text-center">
                     <div className="flex flex-col items-center gap-3">
                       <div className="w-16 h-16 rounded-full bg-muted flex items-center justify-center">
                         <Search size={24} className="text-muted-foreground" />
@@ -444,7 +473,7 @@ const StudentsList: React.FC = () => {
                   <td className="px-4 py-3 font-medium text-foreground">{s.fullName}</td>
                   <td className="px-4 py-3 text-foreground">{s.fatherName}</td>
                   <td className="px-4 py-3 text-foreground">{getClassDisplayName(s.studentClass)}</td>
-                  <td className="px-4 py-3">
+                  {!isTeacher && <td className="px-4 py-3">
                     {s.discount !== 'No Discount' ? (
                       <div>
                         <span className="line-through text-muted-foreground text-xs">{formatRs(s.monthlyFee)}</span>
@@ -455,8 +484,8 @@ const StudentsList: React.FC = () => {
                     ) : (
                       <span className="text-foreground">{formatRs(s.monthlyFee)}</span>
                     )}
-                  </td>
-                  <td className="px-4 py-3 text-foreground">{s.discount === 'No Discount' ? 'None' : s.discount}</td>
+                  </td>}
+                  {!isTeacher && <td className="px-4 py-3 text-foreground">{s.discount === 'No Discount' ? 'None' : s.discount}</td>}
                   <td className="px-4 py-3 text-foreground whitespace-nowrap">{s.fatherPhone || '—'}</td>
                   <td className="px-4 py-3 text-foreground">{s.homeAddress || '—'}</td>
                   <td className="px-4 py-3">
@@ -470,8 +499,8 @@ const StudentsList: React.FC = () => {
                       {(isAdmin || isAccountant) && (
                         <>
                           <button onClick={() => navigate(`/edit/${s.id}`)} className="p-1.5 text-primary hover:bg-primary/10 rounded-lg transition-colors" title="Edit"><Pencil size={16} /></button>
-                          {isAdmin && (
-                            <button onClick={() => setDeleteTarget(s)} className="p-1.5 text-destructive hover:bg-destructive/10 rounded-lg transition-colors" title="Delete"><Trash2 size={16} /></button>
+                          {isAdmin && s.status === 'Active' && (
+                            <button onClick={() => openLeaveDialog(s)} className="p-1.5 text-destructive hover:bg-destructive/10 rounded-lg transition-colors" title="Mark as Left"><Trash2 size={16} /></button>
                           )}
                         </>
                       )}
@@ -509,7 +538,7 @@ const StudentsList: React.FC = () => {
 
               {/* Tabs */}
               <div className="flex border-b border-border mb-4">
-                {['personal', 'academic', 'fee', 'history'].map(tab => (
+                {(isTeacher ? ['personal', 'academic', 'history'] : ['personal', 'academic', 'fee', 'history']).map(tab => (
                   <button key={tab} onClick={() => setViewTab(tab)} className={`px-4 py-2 text-sm font-medium border-b-2 transition-colors capitalize ${viewTab === tab ? 'border-primary text-primary' : 'border-transparent text-muted-foreground hover:text-foreground'}`}>
                     {tab === 'fee' ? 'Fee Info' : tab}
                   </button>
@@ -545,6 +574,9 @@ const StudentsList: React.FC = () => {
                     ['Previous Class', viewStudent.previousClass || '—'],
                     ['Previous Result', viewStudent.previousResult],
                     ['Status', viewStudent.status],
+                    ...(viewStudent.status === 'Left'
+                      ? [['Leaving Date', viewStudent.leavingDate ? formatDate(viewStudent.leavingDate) : '—'], ['Leaving Reason', viewStudent.leavingReason || '—']]
+                      : []),
                   ].map(([label, val]) => (
                     <div key={label} className="flex justify-between py-2 border-b border-border last:border-0">
                       <span className="text-sm text-muted-foreground">{label}</span>
@@ -554,15 +586,15 @@ const StudentsList: React.FC = () => {
                 </div>
               )}
 
-              {viewTab === 'fee' && (
+              {viewTab === 'fee' && !isTeacher && (
                 <div className="space-y-3">
                   {[
                     ['Monthly Fee', formatRs(viewStudent.monthlyFee)],
                     ['Discount', viewStudent.discount === 'No Discount' ? 'None' : `${viewStudent.discount} — ${formatRs(viewStudent.monthlyFee - viewStudent.discountedFee)} off`],
                     ['Final Fee', formatRs(viewStudent.discountedFee) + '/month'],
                     ['Reason', viewStudent.discountReason || '—'],
-                    ['Total Paid (this year)', formatRs(totalPaid(viewStudent.id))],
-                    ['Balance Due', formatRs(totalBalance(viewStudent.id))],
+                    [`Total Paid (${currentYear})`, isFeeHistoryLoading ? '…' : formatRs(paidThisYear)],
+                    [currentBalance < 0 ? 'Advance Credit' : 'Balance Due', isFeeHistoryLoading ? '…' : formatBalance(currentBalance)],
                   ].map(([label, val]) => (
                     <div key={label} className="flex justify-between py-2 border-b border-border last:border-0">
                       <span className="text-sm text-muted-foreground">{label}</span>
@@ -574,10 +606,13 @@ const StudentsList: React.FC = () => {
 
               {viewTab === 'history' && (
                 <div className="space-y-2">
-                  {studentFeeHistory(viewStudent.id).length === 0 ? (
+                  {feeHistoryError && <p className="text-xs text-destructive">{feeHistoryError}</p>}
+                  {isFeeHistoryLoading ? (
+                    <p className="text-sm text-muted-foreground py-4 text-center">Loading fee history...</p>
+                  ) : feeHistory.length === 0 ? (
                     <p className="text-sm text-muted-foreground py-4 text-center">No fee records found</p>
                   ) : (
-                    studentFeeHistory(viewStudent.id).map(r => (
+                    feeHistory.map(r => (
                       <div key={r.id} className="bg-muted/50 rounded-lg p-3 text-sm">
                         <div className="flex justify-between">
                           <span className="font-medium text-foreground">{r.month} {r.year}</span>
@@ -588,7 +623,7 @@ const StudentsList: React.FC = () => {
                             'bg-destructive/10 text-destructive'
                           }`}>{r.status}</span>
                         </div>
-                        <p className="text-muted-foreground mt-1">Paid: {formatRs(r.paidAmount)} / {formatRs(r.totalDue)}</p>
+                        <p className="text-muted-foreground mt-1">Paid: {formatRs(r.paidAmount)} / {formatRs(r.totalDue)} · Balance {formatBalance(r.balanceRemaining)}</p>
                         {r.receiptNumber && <p className="text-muted-foreground text-xs">{r.receiptNumber} • {formatDate(r.paymentDate || '')}</p>}
                         {r.additionalCharges !== 0 && (
                           <p className="text-xs text-muted-foreground">
@@ -611,8 +646,18 @@ const StudentsList: React.FC = () => {
       {deleteTarget && (
         <div className="fixed inset-0 bg-foreground/50 flex items-center justify-center z-50 p-4">
           <div className="bg-card rounded-xl shadow-xl max-w-sm w-full p-6 animate-fade-in">
-            <h3 className="text-lg font-bold text-foreground mb-2">Remove Student?</h3>
-            <p className="text-sm text-muted-foreground mb-4">Are you sure you want to remove <span className="font-medium text-foreground">{deleteTarget.fullName}</span>? This will delete all fee records for this student.</p>
+            <h3 className="text-lg font-bold text-foreground mb-2">Mark Student as Left?</h3>
+            <p className="text-sm text-muted-foreground mb-4"><span className="font-medium text-foreground">{deleteTarget.fullName}</span> will be marked as Left. Their fee history is kept, and no new monthly fees will be generated for them.</p>
+            <div className="space-y-3 mb-4">
+              <div>
+                <label className="text-sm font-medium text-foreground">Leaving date</label>
+                <input type="date" value={leaveForm.date} onChange={e => setLeaveForm(f => ({ ...f, date: e.target.value }))} className="w-full px-3 py-2 border border-input rounded-lg text-sm bg-card focus:ring-2 focus:ring-primary outline-none mt-1" />
+              </div>
+              <div>
+                <label className="text-sm font-medium text-foreground">Reason (optional)</label>
+                <input value={leaveForm.reason} onChange={e => setLeaveForm(f => ({ ...f, reason: e.target.value }))} placeholder="e.g. Moved to another city" className="w-full px-3 py-2 border border-input rounded-lg text-sm bg-card focus:ring-2 focus:ring-primary outline-none mt-1" />
+              </div>
+            </div>
             {deleteError && (
               <p className="text-xs text-destructive mb-3 bg-destructive/5 border border-destructive/30 rounded-md px-2 py-1.5">{deleteError}</p>
             )}
@@ -623,7 +668,7 @@ const StudentsList: React.FC = () => {
                 disabled={isDeleting}
                 className="flex-1 px-4 py-2.5 bg-destructive text-destructive-foreground rounded-lg text-sm font-medium hover:bg-destructive/90 transition-colors disabled:opacity-70 disabled:cursor-not-allowed"
               >
-                {isDeleting ? 'Removing...' : 'Yes, Remove'}
+                {isDeleting ? 'Saving...' : 'Mark as Left'}
               </button>
             </div>
           </div>

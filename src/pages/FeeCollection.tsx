@@ -1,87 +1,77 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { useAppContext } from '@/context/AppContext';
-import { formatRs, generateReceiptNumber, MONTHS, FeeRecord } from '@/data/students';
-import { Plus, Receipt, DollarSign, TrendingUp, AlertTriangle, ChevronDown, ChevronUp, X, CheckCircle, Search, RotateCcw } from 'lucide-react';
+import { useDebouncedValue } from '@/hooks/use-debounced-value';
+import { formatRs, formatDate, MONTHS } from '@/data/students';
+import {
+  API_BASE_URL, ApiFee, ApiPayment, FeeRow, NETWORK_ERROR,
+  apiErrorMessage, authHeaders, formatBalance, isAbortError, readJson, toFeeRow,
+} from '@/lib/api';
+import { Plus, Receipt, DollarSign, TrendingUp, AlertTriangle, ChevronDown, ChevronUp, ChevronLeft, ChevronRight, X, CheckCircle, Search, RotateCcw, History } from 'lucide-react';
 
 type ClassOption = {
   id: string;
   name: string;
+  monthlyFee: number;
 };
 
-const API_BASE_URL = import.meta.env.VITE_API_URL;
+type FeesPagination = {
+  page: number;
+  limit: number;
+  total: number;
+  totalPages: number;
+  hasNextPage: boolean;
+  hasPrevPage: boolean;
+};
+
+type FeesSummary = {
+  records: number;
+  monthlyFees: number;
+  collected: number;
+  unpaidTotalDue: number;
+  partialBalance: number;
+  advanceCredit: number;
+  statusCounts: Record<'Paid' | 'Partial' | 'Unpaid' | 'Advance', number>;
+};
+
+type FeesListResponse = {
+  data?: ApiFee[];
+  pagination?: Partial<FeesPagination>;
+  summary?: Partial<FeesSummary>;
+  error?: string;
+};
+
+type FeeMutationResponse = { fee?: ApiFee; replay?: boolean; error?: string; code?: string };
+
+type ApiClass = { id: number | string; name?: string; monthly_fee?: string | number };
+
+const PAGE_SIZE = 20;
+
+const EMPTY_PAGINATION: FeesPagination = { page: 1, limit: PAGE_SIZE, total: 0, totalPages: 1, hasNextPage: false, hasPrevPage: false };
+const EMPTY_SUMMARY: FeesSummary = {
+  records: 0, monthlyFees: 0, collected: 0, unpaidTotalDue: 0, partialBalance: 0, advanceCredit: 0,
+  statusCounts: { Paid: 0, Partial: 0, Unpaid: 0, Advance: 0 },
+};
 
 const MONTH_TO_NUM: Record<string, number> = {
   'January': 1, 'February': 2, 'March': 3, 'April': 4, 'May': 5, 'June': 6,
   'July': 7, 'August': 8, 'September': 9, 'October': 10, 'November': 11, 'December': 12,
 };
 
-const MONTHS_LOWER = MONTHS.map(m => m.toLowerCase());
+const YEAR_OPTIONS = (() => {
+  const now = new Date().getFullYear();
+  return Array.from({ length: 5 }, (_, i) => now - 3 + i);
+})();
 
-const normalizeFeeRecord = (item: any, fallbackMonth: string, fallbackYear: number): FeeRecord | null => {
-  if (!item) return null;
-  const id = String(item?.id ?? item?._id ?? '');
-  const studentId = String(item?.student_id ?? item?.studentId ?? '');
-  if (!id || !studentId) return null;
-
-  const monthVal = item?.month ?? fallbackMonth;
-  let monthName = fallbackMonth;
-  if (typeof monthVal === 'number') {
-    monthName = MONTHS[monthVal - 1] ?? fallbackMonth;
-  } else if (typeof monthVal === 'string') {
-    const idx = MONTHS_LOWER.indexOf(monthVal.toLowerCase());
-    monthName = idx >= 0 ? MONTHS[idx] : monthVal;
-  }
-
-  const year = Number(item?.year ?? fallbackYear);
-  const monthlyFee = Number(item?.monthly_fee ?? item?.monthlyFee ?? 0);
-  const paidAmount = Number(item?.paid_amount ?? item?.paidAmount ?? 0);
-  const prevBalance = Number(item?.prev_balance ?? item?.prevBalance ?? 0);
-  const additionalCharges = Number(item?.additional_charges ?? item?.additionalCharges ?? 0) || 0;
-  const totalDueWithCharges = Number(item?.total_due ?? item?.totalDue ?? monthlyFee + prevBalance + additionalCharges);
-  const balanceRemaining = Number(item?.balance_remaining ?? item?.balanceRemaining ?? Math.max(0, totalDueWithCharges - paidAmount));
-  const status = (item?.status ?? 'Unpaid') as FeeRecord['status'];
-
-  return {
-    id,
-    studentId,
-    month: monthName,
-    year,
-    monthlyFee,
-    additionalCharges,
-    prevBalance,
-    totalDue: totalDueWithCharges,
-    paidAmount,
-    balanceRemaining,
-    status,
-    paymentDate: item?.payment_date ?? item?.paymentDate,
-    paymentMethod: item?.payment_method ?? item?.paymentMethod,
-    receiptNumber: item?.receipt_number ?? item?.receiptNumber,
-    notes: item?.notes,
-  };
-};
-
-const extractFeeFromResponse = (data: any): any => {
-  if (!data || typeof data !== 'object') return null;
-  return data.fee ?? data?.data?.fee ?? data?.data ?? data;
-};
-
-const FEE_STRUCTURE_SUMMARY = [
-  { cls: 'PG',        students: 0, stdFee: 1300, avgFee: 1300 },
-  { cls: 'Nursery',   students: 0, stdFee: 1400, avgFee: 1400 },
-  { cls: 'Prep',      students: 0, stdFee: 1500, avgFee: 1500 },
-  { cls: 'Class 1-2', students: 0, stdFee: 1600, avgFee: 1600 },
-  { cls: 'Class 3-4', students: 0, stdFee: 1700, avgFee: 1700 },
-  { cls: 'Class 5-6', students: 0, stdFee: 1800, avgFee: 1800 },
-  { cls: 'Class 7',   students: 0, stdFee: 1900, avgFee: 1900 },
-  { cls: 'Class 8',   students: 0, stdFee: 2000, avgFee: 2000 },
-  { cls: 'Class 9',   students: 0, stdFee: 2500, avgFee: 2500 },
-  { cls: 'Class 10',  students: 0, stdFee: 2800, avgFee: 2800 },
-];
+const newIdempotencyKey = () =>
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
 const FeeCollection: React.FC = () => {
-  const { students, feeRecords, setFeeRecords, userRole, authToken } = useAppContext();
-  const activeStudents = students.filter(s => s.status === 'Active');
+  const { students, userRole, authToken } = useAppContext();
+  const activeStudents = useMemo(() => students.filter(s => s.status === 'Active'), [students]);
   const isTeacher = userRole === 'teacher';
+  const isAdmin = userRole === 'admin';
 
   const [selectedMonth, setSelectedMonth] = useState(() => MONTHS[new Date().getMonth()]);
   const [selectedYear, setSelectedYear] = useState(() => new Date().getFullYear());
@@ -98,66 +88,56 @@ const FeeCollection: React.FC = () => {
   const [showReceipt, setShowReceipt] = useState(false);
   const [lastReceipt, setLastReceipt] = useState({ name: '', amount: 0, balance: 0, receipt: '' });
   const [isBalancePayment, setIsBalancePayment] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [paymentError, setPaymentError] = useState<string | null>(null);
+  // One key per payment form: a retried or double-clicked save is recorded only once.
+  const idempotencyKeyRef = useRef<string>(newIdempotencyKey());
 
-  // Filters
+  // Filters (applied on the server)
   const [searchQuery, setSearchQuery] = useState('');
+  const debouncedSearch = useDebouncedValue(searchQuery.trim(), 300);
   const [classFilterId, setClassFilterId] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState('All Status');
+
+  // Paged table data
+  const [page, setPage] = useState(1);
+  const [rows, setRows] = useState<FeeRow[]>([]);
+  const [pagination, setPagination] = useState<FeesPagination>(EMPTY_PAGINATION);
+  const [summary, setSummary] = useState<FeesSummary>(EMPTY_SUMMARY);
+  const [isFeesLoading, setIsFeesLoading] = useState(false);
+  const [feesError, setFeesError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
 
   // Payment modal filters
   const [paymentClassId, setPaymentClassId] = useState<string>('');
   const [paymentSearchQuery, setPaymentSearchQuery] = useState('');
 
-  const [classes, setClasses] = useState<ClassOption[]>([]);
-  const [isFeesLoading, setIsFeesLoading] = useState(false);
+  // The selected student's record for the payment month (looked up on the server, so it is
+  // found even when it is not on the current page or the payment month differs).
+  const [existingRecord, setExistingRecord] = useState<FeeRow | null>(null);
+  const [isExistingLoading, setIsExistingLoading] = useState(false);
 
+  const [classes, setClasses] = useState<ClassOption[]>([]);
   const classNameById = useMemo(() => new Map(classes.map(c => [c.id, c.name] as const)), [classes]);
-  const selectedClassName = classFilterId ? classNameById.get(classFilterId) : undefined;
-  const paymentClassName = paymentClassId ? classNameById.get(paymentClassId) : undefined;
 
   useEffect(() => {
     const controller = new AbortController();
 
     const loadClasses = async () => {
       try {
-        const headers: HeadersInit = {};
-        if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
-
-        const response = await fetch(`${API_BASE_URL}/classes`, { signal: controller.signal, headers });
+        const response = await fetch(`${API_BASE_URL}/classes`, { signal: controller.signal, headers: authHeaders(authToken) });
         if (!response.ok) {
           setClasses([]);
           return;
         }
 
-        const data = await response.json();
-        const list = Array.isArray(data)
-          ? data
-          : Array.isArray((data as any)?.classes)
-            ? (data as any).classes
-            : Array.isArray((data as any)?.data)
-              ? (data as any).data
-              : [];
-
-        const mapped: ClassOption[] = (Array.isArray(list) ? list : [])
-          .map((item: any) => {
-            const rawId = item?.id ?? item?._id ?? item?.class_id ?? item?.value;
-            if (rawId == null) return null;
-            const id = String(rawId);
-            const name =
-              item?.name ??
-              item?.class_name ??
-              item?.title ??
-              item?.label ??
-              (typeof item?.class_number === 'number' ? `Class ${item.class_number}` : undefined) ??
-              (typeof item?.class === 'string' ? item.class : undefined) ??
-              `Class ${id}`;
-            return { id, name: String(name) };
-          })
-          .filter(Boolean) as ClassOption[];
-
-        setClasses(mapped);
+        const data = await readJson<ApiClass[] | { data?: ApiClass[] }>(response);
+        const list = Array.isArray(data) ? data : data.data ?? [];
+        setClasses(list
+          .filter(item => item?.id != null)
+          .map(item => ({ id: String(item.id), name: item.name ?? `Class ${item.id}`, monthlyFee: Number(item.monthly_fee) || 0 })));
       } catch (err) {
-        if ((err as any)?.name === 'AbortError') return;
+        if (isAbortError(err)) return;
         setClasses([]);
       }
     };
@@ -166,170 +146,93 @@ const FeeCollection: React.FC = () => {
     return () => controller.abort();
   }, [authToken]);
 
+  // Any filter change starts again from page 1.
+  useEffect(() => {
+    setPage(1);
+  }, [selectedMonth, selectedYear, debouncedSearch, classFilterId, statusFilter]);
+
   useEffect(() => {
     const controller = new AbortController();
 
-    const loadFeesForMonth = async () => {
+    const loadFeesPage = async () => {
       try {
         setIsFeesLoading(true);
-        const monthNum = MONTH_TO_NUM[selectedMonth] ?? new Date().getMonth() + 1;
-        const params = new URLSearchParams();
-        params.set('month', String(monthNum));
-        params.set('year', String(selectedYear));
-
-        const headers: HeadersInit = {};
-        if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+        setFeesError(null);
+        const params = new URLSearchParams({
+          month: String(MONTH_TO_NUM[selectedMonth] ?? new Date().getMonth() + 1),
+          year: String(selectedYear),
+          page: String(page),
+          limit: String(PAGE_SIZE),
+        });
+        if (debouncedSearch) params.set('search', debouncedSearch);
+        if (classFilterId) params.set('classId', classFilterId);
+        if (statusFilter !== 'All Status') params.set('status', statusFilter);
 
         const response = await fetch(`${API_BASE_URL}/fees?${params.toString()}`, {
           signal: controller.signal,
-          headers,
+          headers: authHeaders(authToken),
         });
-
+        const data = await readJson<FeesListResponse>(response);
         if (!response.ok) {
-          setIsFeesLoading(false);
+          setFeesError(data.error || 'Could not load fee records.');
           return;
         }
 
-        const data = await response.json();
-        const list = Array.isArray(data)
-          ? data
-          : Array.isArray((data as any)?.fees)
-            ? (data as any).fees
-            : Array.isArray((data as any)?.data)
-              ? (data as any).data
-              : [];
-
-        const mapped: FeeRecord[] = (Array.isArray(list) ? list : [])
-          .map((item: any) => normalizeFeeRecord(item, selectedMonth, selectedYear))
-          .filter(Boolean) as FeeRecord[];
-
-        setFeeRecords(mapped);
+        setRows((data.data ?? []).map(toFeeRow).filter((r): r is FeeRow => r !== null));
+        setPagination({ ...EMPTY_PAGINATION, ...data.pagination });
+        setSummary({ ...EMPTY_SUMMARY, ...data.summary, statusCounts: { ...EMPTY_SUMMARY.statusCounts, ...data.summary?.statusCounts } });
       } catch (err) {
-        if ((err as any)?.name === 'AbortError') return;
+        if (isAbortError(err)) return;
+        setFeesError('Could not reach the server to load fee records.');
       } finally {
-        setIsFeesLoading(false);
+        if (!controller.signal.aborted) setIsFeesLoading(false);
       }
     };
 
-    loadFeesForMonth();
+    loadFeesPage();
     return () => controller.abort();
-  }, [selectedMonth, selectedYear, authToken]);
-
-  const [studentFilterIds, setStudentFilterIds] = useState<Set<string> | null>(null);
-  const [isStudentFilterLoading, setIsStudentFilterLoading] = useState(false);
-  const [studentFilterError, setStudentFilterError] = useState<string | null>(null);
-
-  const allRecordsForMonth = useMemo(() => {
-    return feeRecords.filter(r => r.month === selectedMonth && r.year === selectedYear);
-  }, [feeRecords, selectedMonth, selectedYear]);
+  }, [page, selectedMonth, selectedYear, debouncedSearch, classFilterId, statusFilter, authToken, reloadKey]);
 
   useEffect(() => {
-    if (!searchQuery && !classFilterId) {
-      setStudentFilterIds(null);
-      setStudentFilterError(null);
+    if (!showPaymentModal || !paymentStudentId) {
+      setExistingRecord(null);
       return;
     }
-
     const controller = new AbortController();
 
-    const fetchFilteredStudents = async () => {
+    const lookup = async () => {
       try {
-        setIsStudentFilterLoading(true);
-        setStudentFilterError(null);
-
-        const params = new URLSearchParams();
-        if (searchQuery) params.set('search', searchQuery);
-
-        if (classFilterId) {
-          params.set('class_id', classFilterId);
-        }
-
-        const qs = params.toString();
-        if (!qs) {
-          setStudentFilterIds(null);
-          return;
-        }
-
-        const url = `${API_BASE_URL}/students?${qs}`;
-        const headers: HeadersInit = {};
-        if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
-
-        const response = await fetch(url, { signal: controller.signal, headers });
-        if (!response.ok) {
-          setStudentFilterError('Unable to apply server-side student filters. Showing local results.');
-          setStudentFilterIds(null);
-          return;
-        }
-
-        const data = await response.json();
-        const list = Array.isArray(data)
-          ? data
-          : Array.isArray((data as any)?.students)
-            ? (data as any).students
-            : Array.isArray((data as any)?.data)
-              ? (data as any).data
-              : [];
-
-        if (!Array.isArray(list)) {
-          setStudentFilterIds(null);
-          return;
-        }
-
-        const ids = new Set<string>();
-        list.forEach((item: any) => {
-          const id = item?.id ?? item?._id;
-          if (id != null) ids.add(String(id));
+        setIsExistingLoading(true);
+        const params = new URLSearchParams({
+          studentId: paymentStudentId,
+          month: String(MONTH_TO_NUM[paymentMonth]),
+          year: String(paymentYear),
         });
-
-        setStudentFilterIds(ids.size > 0 ? ids : null);
+        const response = await fetch(`${API_BASE_URL}/fees?${params.toString()}`, { signal: controller.signal, headers: authHeaders(authToken) });
+        const data = await readJson<FeesListResponse>(response);
+        const record = response.ok ? toFeeRow(data.data?.[0]) : null;
+        setExistingRecord(record);
+        if (record) setPaymentAdditionalCharges(record.additionalCharges ?? 0);
       } catch (err) {
-        if ((err as any)?.name === 'AbortError') return;
-        setStudentFilterError('Unable to apply server-side student filters. Showing local results.');
-        setStudentFilterIds(null);
+        if (isAbortError(err)) return;
+        setExistingRecord(null);
       } finally {
-        setIsStudentFilterLoading(false);
+        if (!controller.signal.aborted) setIsExistingLoading(false);
       }
     };
 
-    fetchFilteredStudents();
-
+    lookup();
     return () => controller.abort();
-  }, [searchQuery, classFilterId, authToken]);
+  }, [showPaymentModal, paymentStudentId, paymentMonth, paymentYear, authToken]);
 
-  const currentRecords = useMemo(() => {
-    return allRecordsForMonth.filter(r => {
-      const student = students.find(s => s.id === r.studentId);
-      if (!student) return false;
-      if (studentFilterIds && !studentFilterIds.has(student.id)) return false;
-      // Search filter
-      if (searchQuery) {
-        const q = searchQuery.toLowerCase();
-        if (!student.fullName.toLowerCase().includes(q) && !student.fatherName.toLowerCase().includes(q)) return false;
-      }
-      // Class filter (best-effort local match; the server-filtered ID set is the source of truth)
-      if (classFilterId && String(student.class_id) !== String(classFilterId)) return false;
-      // Status filter
-      if (statusFilter !== 'All Status' && r.status !== statusFilter) return false;
-      return true;
-    });
-  }, [allRecordsForMonth, students, studentFilterIds, searchQuery, selectedClassName, statusFilter]);
+  const stats = {
+    expected: summary.monthlyFees,
+    collected: summary.collected,
+    outstanding: summary.unpaidTotalDue,
+    pending: summary.partialBalance,
+  };
 
-  const stats = useMemo(() => {
-    const expected = allRecordsForMonth.reduce((s, r) => s + r.monthlyFee, 0);
-    const collected = allRecordsForMonth.reduce((s, r) => s + r.paidAmount, 0);
-    const outstanding = allRecordsForMonth.filter(r => r.status === 'Unpaid').reduce((s, r) => s + r.totalDue, 0);
-    const pending = allRecordsForMonth.filter(r => r.status === 'Partial').reduce((s, r) => s + r.balanceRemaining, 0);
-    return { expected, collected, outstanding, pending };
-  }, [allRecordsForMonth]);
-
-  const filteredStatusCounts = useMemo(() => {
-    const paid = currentRecords.filter(r => r.status === 'Paid').length;
-    const partial = currentRecords.filter(r => r.status === 'Partial').length;
-    const unpaid = currentRecords.filter(r => r.status === 'Unpaid').length;
-    return { paid, partial, unpaid };
-  }, [currentRecords]);
-
-  const hasActiveFilters = searchQuery || !!classFilterId || statusFilter !== 'All Status';
+  const hasActiveFilters = !!searchQuery || !!classFilterId || statusFilter !== 'All Status';
 
   const resetFilters = () => {
     setSearchQuery('');
@@ -338,14 +241,14 @@ const FeeCollection: React.FC = () => {
   };
 
   const selectedStudent = students.find(s => s.id === paymentStudentId);
-  const existingRecord = feeRecords.find(r => r.studentId === paymentStudentId && r.month === paymentMonth && r.year === paymentYear);
-  const payingNow = parseInt(paymentAmount) || 0;
-  // Determine total due: prefer server-provided record, otherwise compute from student data + prevBalance + entered additional charges
-  const computedAdditional = Number(paymentAdditionalCharges) || 0;
+  const payingNow = Number(paymentAmount) || 0;
+  const enteredAdditional = Number(paymentAdditionalCharges) || 0;
+  // Existing record: server total, adjusted if the additional charges are being changed.
+  // New record: the server adds any balance carried from earlier months when it is saved.
   const totalDue = existingRecord
-    ? existingRecord.totalDue
+    ? existingRecord.totalDue - (existingRecord.additionalCharges ?? 0) + enteredAdditional
     : selectedStudent
-      ? selectedStudent.discountedFee + (existingRecord?.prevBalance || 0) + computedAdditional
+      ? selectedStudent.discountedFee + enteredAdditional
       : 0;
   const alreadyPaid = existingRecord ? existingRecord.paidAmount || 0 : 0;
   const balanceAfter = totalDue - (alreadyPaid + payingNow);
@@ -361,218 +264,201 @@ const FeeCollection: React.FC = () => {
     });
   }, [activeStudents, paymentClassId, paymentSearchQuery]);
 
-  const openPayment = (studentId?: string, balance?: boolean) => {
-    setPaymentStudentId(studentId || '');
-    setPaymentAmount('');
+  const openPayment = (row?: FeeRow, balance?: boolean) => {
+    idempotencyKeyRef.current = newIdempotencyKey();
+    setPaymentError(null);
+    setPaymentStudentId(row?.studentId || '');
+    setPaymentAmount(balance && row ? String(Math.max(0, row.balanceRemaining)) : '');
     setPaymentMethod('Cash');
     setPaymentDate(new Date().toISOString().split('T')[0]);
     setPaymentNotes('');
-    setPaymentMonth(selectedMonth);
-    setPaymentYear(selectedYear);
+    setPaymentMonth(row?.month || selectedMonth);
+    setPaymentYear(row?.year || selectedYear);
     setIsBalancePayment(!!balance);
     setPaymentClassId('');
     setPaymentSearchQuery('');
-    setPaymentAdditionalCharges(0);
+    setPaymentAdditionalCharges(row?.additionalCharges ?? 0);
     setShowPaymentModal(true);
+  };
 
-    if (balance && studentId) {
-      const rec = feeRecords.find(r => r.studentId === studentId && r.month === selectedMonth && r.year === selectedYear);
-      if (rec) setPaymentAmount(String(rec.balanceRemaining));
-      if (rec) setPaymentAdditionalCharges(rec.additionalCharges ?? 0);
+  // Sends the payment. Returns the server's JSON on success; throws an Error with the
+  // server's message otherwise. Nothing is shown as recorded unless the server confirms it.
+  const submitPayment = async (confirmDuplicate: boolean): Promise<FeeMutationResponse> => {
+    const headers = authHeaders(authToken, { 'Content-Type': 'application/json', 'Idempotency-Key': idempotencyKeyRef.current });
+    const common = {
+      paidAmount: payingNow,
+      paymentDate,
+      paymentMethod,
+      ...(paymentNotes ? { notes: paymentNotes } : {}),
+      ...(confirmDuplicate ? { confirmDuplicate: true } : {}),
+    };
+
+    const request = existingRecord
+      ? fetch(`${API_BASE_URL}/fees/${existingRecord.id}`, {
+          method: 'PUT',
+          headers,
+          body: JSON.stringify({
+            ...common,
+            // Only send charges when changed, so a payment never wipes existing charges.
+            ...(enteredAdditional !== (existingRecord.additionalCharges ?? 0) ? { additionalCharges: enteredAdditional } : {}),
+          }),
+        })
+      : fetch(`${API_BASE_URL}/fees`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            ...common,
+            studentId: paymentStudentId,
+            month: MONTH_TO_NUM[paymentMonth],
+            year: paymentYear,
+            additionalCharges: enteredAdditional,
+          }),
+        });
+
+    const response = await request;
+    const data = await readJson<FeeMutationResponse>(response);
+    if (response.ok) return data;
+
+    if (response.status === 409 && data.code === 'DUPLICATE_PAYMENT' && !confirmDuplicate) {
+      const recordAnyway = window.confirm(
+        `${data.error}\n\nPress OK only if this is a separate payment that should be recorded again.`
+      );
+      if (recordAnyway) return submitPayment(true);
+      throw new Error('Payment not recorded (possible duplicate).');
     }
+    throw new Error(data.error || `Payment not recorded (server error ${response.status}).`);
   };
 
   const savePayment = async () => {
-    if (isTeacher) return;
+    if (isTeacher || isSaving) return;
     if (!paymentStudentId || payingNow <= 0) return;
-    const student = students.find(s => s.id === paymentStudentId)!;
-    const receiptNum = generateReceiptNumber();
+    const student = students.find(s => s.id === paymentStudentId);
 
-    const monthNum = MONTH_TO_NUM[paymentMonth] ?? new Date().getMonth() + 1;
-
+    setIsSaving(true);
+    setPaymentError(null);
     try {
-      if (existingRecord) {
-        const newPaid = existingRecord.paidAmount + payingNow;
-        const newBalance = existingRecord.totalDue - newPaid;
-        const newStatus: FeeRecord['status'] = newBalance <= 0 ? 'Paid' : 'Partial';
+      const data = await submitPayment(false);
+      const saved = toFeeRow(data.fee);
 
-        const payload = {
-          paidAmount: payingNow,
-          paymentDate: paymentDate,
-          paymentMethod: paymentMethod,
-          notes: paymentNotes || existingRecord.notes,
-          additionalCharges: Number(paymentAdditionalCharges) || 0,
-        };
-
-        const headers: HeadersInit = { 'Content-Type': 'application/json' };
-        if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
-
-        const response = await fetch(`${API_BASE_URL}/fees/${existingRecord.id}`, {
-          method: 'PUT',
-          headers,
-          body: JSON.stringify(payload),
-        });
-
-        if (response.ok) {
-          const updated = await response.json().catch(() => ({} as any));
-          const normalized = normalizeFeeRecord(extractFeeFromResponse(updated), paymentMonth, paymentYear);
-          const convertedRecord: FeeRecord = normalized ?? {
-            ...existingRecord,
-            paidAmount: newPaid,
-            balanceRemaining: Math.max(0, newBalance),
-            status: newStatus,
-            paymentDate: paymentDate,
-            paymentMethod: paymentMethod,
-            receiptNumber: existingRecord.receiptNumber ?? receiptNum,
-            notes: paymentNotes || existingRecord.notes,
-            additionalCharges: existingRecord.additionalCharges ?? 0,
-          };
-          setFeeRecords(prev => prev.map(r => r.id === existingRecord.id ? convertedRecord : r));
-          setLastReceipt({ name: student.fullName, amount: payingNow, balance: convertedRecord.balanceRemaining, receipt: convertedRecord.receiptNumber || receiptNum });
-        } else {
-          setFeeRecords(prev => prev.map(r => r.id === existingRecord.id ? {
-            ...r, paidAmount: newPaid, balanceRemaining: Math.max(0, newBalance), status: newStatus,
-            paymentDate: paymentDate, paymentMethod: paymentMethod, receiptNumber: receiptNum, notes: paymentNotes || r.notes, additionalCharges: r.additionalCharges ?? 0,
-          } : r));
-          setLastReceipt({ name: student.fullName, amount: payingNow, balance: Math.max(0, newBalance), receipt: receiptNum });
-        }
-      } else {
-        const prevBal = existingRecord?.prevBalance || 0;
-        const due = student.discountedFee + prevBal + (Number(paymentAdditionalCharges) || 0);
-        const bal = due - payingNow;
-        const status: FeeRecord['status'] = bal <= 0 ? (payingNow > due ? 'Advance' : 'Paid') : payingNow > 0 ? 'Partial' : 'Unpaid';
-
-        const payload = {
-          studentId: paymentStudentId,
-          month: monthNum,
-          year: paymentYear,
-          paidAmount: payingNow,
-          paymentDate: paymentDate,
-          paymentMethod: paymentMethod,
-          notes: paymentNotes,
-          additionalCharges: Number(paymentAdditionalCharges) || 0,
-        };
-
-        const headers: HeadersInit = { 'Content-Type': 'application/json' };
-        if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
-
-        const response = await fetch(`${API_BASE_URL}/fees`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(payload),
-        });
-
-        if (response.ok) {
-          const created = await response.json().catch(() => ({} as any));
-          const normalized = normalizeFeeRecord(extractFeeFromResponse(created), paymentMonth, paymentYear);
-          if (normalized) {
-            setFeeRecords(prev => {
-              const withoutDuplicate = prev.filter(r => !(r.studentId === normalized.studentId && r.month === normalized.month && r.year === normalized.year));
-              return [...withoutDuplicate, normalized];
-            });
-            setLastReceipt({ name: student.fullName, amount: payingNow, balance: normalized.balanceRemaining, receipt: normalized.receiptNumber || receiptNum });
-          } else {
-            const newRecord: FeeRecord = {
-              id: `f-${Date.now()}`,
-              studentId: paymentStudentId,
-              month: paymentMonth,
-              year: paymentYear,
-              monthlyFee: student.discountedFee,
-              prevBalance: prevBal,
-              additionalCharges: Number(paymentAdditionalCharges) || 0,
-              totalDue: due,
-              paidAmount: payingNow,
-              balanceRemaining: Math.max(0, bal),
-              status,
-              paymentDate,
-              paymentMethod,
-              receiptNumber: receiptNum,
-              notes: paymentNotes,
-            };
-            setFeeRecords(prev => [...prev, newRecord]);
-            setLastReceipt({ name: student.fullName, amount: payingNow, balance: Math.max(0, bal), receipt: receiptNum });
-          }
-        } else {
-          const newRecord: FeeRecord = {
-            id: `f-${Date.now()}`,
-            studentId: paymentStudentId,
-            month: paymentMonth,
-            year: paymentYear,
-            monthlyFee: student.discountedFee,
-            prevBalance: prevBal,
-            additionalCharges: Number(paymentAdditionalCharges) || 0,
-            totalDue: due,
-            paidAmount: payingNow,
-            balanceRemaining: Math.max(0, bal),
-            status,
-            paymentDate,
-            paymentMethod,
-            receiptNumber: receiptNum,
-            notes: paymentNotes,
-          };
-          setFeeRecords(prev => [...prev, newRecord]);
-          setLastReceipt({ name: student.fullName, amount: payingNow, balance: Math.max(0, bal), receipt: receiptNum });
-        }
-      }
+      setLastReceipt({
+        name: student?.fullName ?? saved?.studentName ?? '',
+        amount: payingNow,
+        balance: saved?.balanceRemaining ?? 0,
+        receipt: saved?.receiptNumber ?? '',
+      });
+      setShowPaymentModal(false);
+      setShowReceipt(true);
+      setReloadKey(k => k + 1); // later months may have changed too: refetch the page
     } catch (err) {
-      console.error('Error saving payment:', err);
-      const prevBal = existingRecord?.prevBalance || 0;
-      const due = student.discountedFee + prevBal + (Number(paymentAdditionalCharges) || 0);
-      const bal = due - payingNow;
-      const status: FeeRecord['status'] = bal <= 0 ? (payingNow > due ? 'Advance' : 'Paid') : payingNow > 0 ? 'Partial' : 'Unpaid';
-
-      if (existingRecord && isBalancePayment) {
-        const newPaid = existingRecord.paidAmount + payingNow;
-        const newBalance = existingRecord.totalDue - newPaid;
-        const newStatus: FeeRecord['status'] = newBalance <= 0 ? (newPaid > existingRecord.totalDue ? 'Advance' : 'Paid') : 'Partial';
-        setFeeRecords(prev => prev.map(r => r.id === existingRecord.id ? {
-          ...r, paidAmount: newPaid, balanceRemaining: Math.max(0, newBalance), status: newStatus,
-          paymentDate: paymentDate, paymentMethod: paymentMethod, receiptNumber: receiptNum, notes: paymentNotes || r.notes,
-        } : r));
-        setLastReceipt({ name: student.fullName, amount: payingNow, balance: Math.max(0, newBalance), receipt: receiptNum });
-      } else if (existingRecord) {
-        const newRecord: FeeRecord = {
-          ...existingRecord,
-          monthlyFee: student.discountedFee,
-          prevBalance: prevBal,
-          additionalCharges: existingRecord.additionalCharges ?? 0,
-          totalDue: due,
-          paidAmount: payingNow,
-          balanceRemaining: Math.max(0, bal),
-          status,
-          paymentDate,
-          paymentMethod,
-          receiptNumber: receiptNum,
-          notes: paymentNotes,
-        };
-        setFeeRecords(prev => prev.map(r => r.id === existingRecord.id ? newRecord : r));
-        setLastReceipt({ name: student.fullName, amount: payingNow, balance: Math.max(0, bal), receipt: receiptNum });
-      } else {
-        const newRecord: FeeRecord = {
-          id: `f-${Date.now()}`,
-          studentId: paymentStudentId,
-          month: paymentMonth,
-          year: paymentYear,
-          monthlyFee: student.discountedFee,
-          prevBalance: prevBal,
-          additionalCharges: Number(paymentAdditionalCharges) || 0,
-          totalDue: due,
-          paidAmount: payingNow,
-          balanceRemaining: Math.max(0, bal),
-          status,
-          paymentDate,
-          paymentMethod,
-          receiptNumber: receiptNum,
-          notes: paymentNotes,
-        };
-        setFeeRecords(prev => [...prev, newRecord]);
-        setLastReceipt({ name: student.fullName, amount: payingNow, balance: Math.max(0, bal), receipt: receiptNum });
-      }
+      setPaymentError(
+        err instanceof TypeError
+          // The form keeps its idempotency key, so pressing Save again can never record it twice.
+          ? 'Could not get a reply from the server. Check the connection and press Save again — the payment will not be recorded twice.'
+          : (err as Error).message
+      );
+    } finally {
+      setIsSaving(false);
     }
-
-    setShowPaymentModal(false);
-    setShowReceipt(true);
   };
+
+  // ---- Payment history / void / delete (admin & accountant view; admin acts) ----
+  const [historyRow, setHistoryRow] = useState<FeeRow | null>(null);
+  const [payments, setPayments] = useState<ApiPayment[]>([]);
+  const [isHistoryLoading, setIsHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [voidTarget, setVoidTarget] = useState<ApiPayment | null>(null);
+  const [voidReason, setVoidReason] = useState('');
+  const [isHistoryBusy, setIsHistoryBusy] = useState(false);
+
+  const loadPayments = async (row: FeeRow) => {
+    setIsHistoryLoading(true);
+    setHistoryError(null);
+    try {
+      const response = await fetch(`${API_BASE_URL}/fees/${row.id}/payments`, { headers: authHeaders(authToken) });
+      if (!response.ok) {
+        setHistoryError(await apiErrorMessage(response, 'Could not load payments'));
+        setPayments([]);
+        return;
+      }
+      const data = await readJson<{ data?: ApiPayment[] }>(response);
+      setPayments(data.data ?? []);
+    } catch {
+      setHistoryError('Could not reach the server to load payments.');
+    } finally {
+      setIsHistoryLoading(false);
+    }
+  };
+
+  const openHistory = (row: FeeRow) => {
+    setHistoryRow(row);
+    setVoidTarget(null);
+    setVoidReason('');
+    setPayments([]);
+    loadPayments(row);
+  };
+
+  const confirmVoid = async () => {
+    if (!historyRow || !voidTarget || !voidReason.trim() || isHistoryBusy) return;
+    setIsHistoryBusy(true);
+    setHistoryError(null);
+    try {
+      const response = await fetch(`${API_BASE_URL}/fees/${historyRow.id}/payments/${voidTarget.id}/void`, {
+        method: 'POST',
+        headers: authHeaders(authToken, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ reason: voidReason.trim() }),
+      });
+      if (!response.ok) {
+        setHistoryError(await apiErrorMessage(response, 'Could not void the payment'));
+        return;
+      }
+      const data = await readJson<FeeMutationResponse>(response);
+      const updated = toFeeRow(data.fee);
+      if (updated) setHistoryRow(prev => (prev ? { ...prev, ...updated } : updated));
+      setVoidTarget(null);
+      setVoidReason('');
+      await loadPayments(historyRow);
+      setReloadKey(k => k + 1); // later months were recalculated too
+    } catch {
+      setHistoryError(NETWORK_ERROR);
+    } finally {
+      setIsHistoryBusy(false);
+    }
+  };
+
+  const activePayments = payments.filter(p => !p.voided_at);
+
+  const deleteFeeRecord = async () => {
+    if (!historyRow || isHistoryBusy) return;
+    if (!window.confirm(`Delete the ${historyRow.month} ${historyRow.year} fee record for ${historyRow.studentName ?? 'this student'}? Later months will be recalculated.`)) return;
+    setIsHistoryBusy(true);
+    setHistoryError(null);
+    try {
+      const response = await fetch(`${API_BASE_URL}/fees/${historyRow.id}`, { method: 'DELETE', headers: authHeaders(authToken) });
+      if (!response.ok) {
+        setHistoryError(await apiErrorMessage(response, 'Could not delete the fee record'));
+        return;
+      }
+      setHistoryRow(null);
+      setReloadKey(k => k + 1);
+    } catch {
+      setHistoryError(NETWORK_ERROR);
+    } finally {
+      setIsHistoryBusy(false);
+    }
+  };
+
+  // Class fee structure from the classes table and active students (no hardcoded figures).
+  const feeStructure = useMemo(() => {
+    return classes.map(c => {
+      const inClass = activeStudents.filter(s => String(s.class_id) === c.id);
+      const total = inClass.reduce((sum, s) => sum + (Number(s.discountedFee) || 0), 0);
+      return { id: c.id, name: c.name, stdFee: c.monthlyFee, students: inClass.length, total, avgFee: inClass.length ? Math.round(total / inClass.length) : 0 };
+    });
+  }, [classes, activeStudents]);
+  const feeStructureTotals = useMemo(() => ({
+    students: feeStructure.reduce((s, r) => s + r.students, 0),
+    expected: feeStructure.reduce((s, r) => s + r.total, 0),
+  }), [feeStructure]);
 
   const statCards = [
     { label: 'Expected This Month', value: stats.expected, icon: DollarSign, color: 'bg-primary/10 text-primary' },
@@ -588,6 +474,10 @@ const FeeCollection: React.FC = () => {
     };
     return <span className={`px-2 py-1 rounded-full text-xs font-medium ${styles[status] || ''}`}>{status}</span>;
   };
+
+  const firstRowNumber = pagination.total === 0 ? 0 : (pagination.page - 1) * pagination.limit + 1;
+  const lastRowNumber = Math.min(pagination.page * pagination.limit, pagination.total);
+  const counts = summary.statusCounts;
 
   return (
     <div className="max-w-7xl mx-auto">
@@ -606,7 +496,7 @@ const FeeCollection: React.FC = () => {
             {MONTHS.map(m => <option key={m}>{m}</option>)}
           </select>
           <select value={selectedYear} onChange={e => setSelectedYear(parseInt(e.target.value))} className="px-3 py-2 border border-input rounded-lg text-sm bg-card focus:ring-2 focus:ring-primary outline-none">
-            <option>2024</option><option>2025</option><option>2026</option>
+            {YEAR_OPTIONS.map(y => <option key={y} value={y}>{y}</option>)}
           </select>
           {!isTeacher && (
             <button onClick={() => openPayment()} className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors">
@@ -616,7 +506,7 @@ const FeeCollection: React.FC = () => {
         </div>
       </div>
 
-      {/* Stats */}
+      {/* Stats (whole month, not just the current page) */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
         {statCards.map(s => (
           <div key={s.label} className="bg-card rounded-xl border border-border p-4 flex items-center gap-3">
@@ -634,24 +524,20 @@ const FeeCollection: React.FC = () => {
       {/* Filter & Search Bar */}
       <div className="bg-card rounded-xl border border-border p-4 mb-4">
         <div className="flex flex-col lg:flex-row gap-3">
-          {/* Search */}
           <div className="relative flex-1">
             <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
             <input
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
               className="w-full pl-9 pr-3 py-2 border border-input rounded-lg text-sm bg-card focus:ring-2 focus:ring-primary outline-none"
-              placeholder="Search student name or father name..."
+              placeholder="Search student name, father name or admission no..."
             />
           </div>
-          {/* Filters */}
           <div className="flex flex-wrap gap-2">
             <select value={classFilterId} onChange={e => setClassFilterId(e.target.value)} className="px-3 py-2 border border-input rounded-lg text-sm bg-card focus:ring-2 focus:ring-primary outline-none">
               <option value="">All Classes</option>
               {classes.map(c => (
-                <option key={c.id} value={c.id}>
-                  {c.name}
-                </option>
+                <option key={c.id} value={c.id}>{c.name}</option>
               ))}
             </select>
             <select value={statusFilter} onChange={e => setStatusFilter(e.target.value)} className="px-3 py-2 border border-input rounded-lg text-sm bg-card focus:ring-2 focus:ring-primary outline-none">
@@ -668,16 +554,12 @@ const FeeCollection: React.FC = () => {
             )}
           </div>
         </div>
-        {/* Results summary */}
         <p className="text-xs text-muted-foreground mt-3">
-          Showing {currentRecords.length} of {allRecordsForMonth.length} students — {filteredStatusCounts.paid} Paid, {filteredStatusCounts.partial} Partial, {filteredStatusCounts.unpaid} Unpaid
+          {pagination.total} of {summary.records} records this month — {counts.Paid} Paid, {counts.Partial} Partial, {counts.Unpaid} Unpaid{counts.Advance ? `, ${counts.Advance} Advance` : ''}
+          {summary.advanceCredit > 0 && ` · ${formatRs(summary.advanceCredit)} advance credit`}
         </p>
-        {isStudentFilterLoading && (
-          <p className="text-[11px] text-muted-foreground mt-1">Applying server filters...</p>
-        )}
-        {studentFilterError && (
-          <p className="text-[11px] text-destructive mt-1">{studentFilterError}</p>
-        )}
+        {isFeesLoading && <p className="text-[11px] text-muted-foreground mt-1">Loading...</p>}
+        {feesError && <p className="text-[11px] text-destructive mt-1">{feesError}</p>}
       </div>
 
       {/* Fee Table */}
@@ -692,15 +574,15 @@ const FeeCollection: React.FC = () => {
               </tr>
             </thead>
             <tbody>
-              {currentRecords.length === 0 ? (
+              {rows.length === 0 && !isFeesLoading ? (
                 <tr>
                   <td colSpan={11} className="px-3 py-12 text-center">
                     <div className="flex flex-col items-center gap-3">
                       <div className="w-16 h-16 rounded-full bg-muted flex items-center justify-center">
                         <Search size={24} className="text-muted-foreground" />
                       </div>
-                      <p className="text-sm font-medium text-foreground">No records match your search</p>
-                      <p className="text-xs text-muted-foreground">Try adjusting your filters or search term</p>
+                      <p className="text-sm font-medium text-foreground">{hasActiveFilters ? 'No records match your search' : 'No fee records for this month'}</p>
+                      {hasActiveFilters && <p className="text-xs text-muted-foreground">Try adjusting your filters or search term</p>}
                       {hasActiveFilters && (
                         <button onClick={resetFilters} className="mt-1 px-4 py-2 bg-primary text-primary-foreground rounded-lg text-xs font-medium hover:bg-primary/90 transition-colors">
                           Reset Filters
@@ -709,44 +591,45 @@ const FeeCollection: React.FC = () => {
                     </div>
                   </td>
                 </tr>
-              ) : currentRecords.map((r, i) => {
+              ) : rows.map((r, i) => {
                 const student = students.find(s => s.id === r.studentId);
-                if (!student) return null;
+                const name = r.studentName ?? student?.fullName ?? 'Unknown student';
+                const father = r.fatherName ?? student?.fatherName ?? '';
+                const className = r.className ?? (r.classId ? classNameById.get(r.classId) : undefined) ?? student?.studentClass ?? '';
                 return (
                   <tr key={r.id} className="border-b border-border hover:bg-muted/30 transition-colors">
-                    <td className="px-3 py-3 text-muted-foreground">{i + 1}</td>
+                    <td className="px-3 py-3 text-muted-foreground">{firstRowNumber + i}</td>
                     <td className="px-3 py-3">
-                      <span className="font-medium text-foreground">{student.fullName}</span>
-                      <br /><span className="text-xs text-muted-foreground">{classes.find(c => String(c.id) === String(student.class_id))?.name || student.studentClass}</span>
+                      <span className="font-medium text-foreground">{name}</span>
+                      <br /><span className="text-xs text-muted-foreground">{className}</span>
                     </td>
-                    <td className="px-3 py-3 text-foreground">{student.fatherName}</td>
+                    <td className="px-3 py-3 text-foreground">{father}</td>
                     <td className="px-3 py-3 font-medium text-primary">{formatRs(r.monthlyFee)}</td>
-                    <td className="px-3 py-3"><span className={r.prevBalance > 0 ? 'text-warning font-medium' : 'text-muted-foreground'}>{formatRs(r.prevBalance)}</span></td>
+                    <td className="px-3 py-3"><span className={r.prevBalance > 0 ? 'text-warning font-medium' : r.prevBalance < 0 ? 'text-primary font-medium' : 'text-muted-foreground'}>{formatBalance(r.prevBalance)}</span></td>
                     <td className="px-3 py-3"><span className={r.additionalCharges > 0 ? 'text-warning font-medium' : 'text-muted-foreground'}>{formatRs(r.additionalCharges)}</span></td>
                     <td className="px-3 py-3 font-medium text-foreground">{formatRs(r.totalDue)}</td>
                     <td className="px-3 py-3 text-foreground">{formatRs(r.paidAmount)}</td>
                     <td className="px-3 py-3">
-                      <span className={r.balanceRemaining > 0 ? 'text-destructive font-bold' : 'text-muted-foreground'}>
-                        {formatRs(r.balanceRemaining)}
+                      <span className={r.balanceRemaining > 0 ? 'text-destructive font-bold' : r.balanceRemaining < 0 ? 'text-primary font-medium' : 'text-muted-foreground'}>
+                        {formatBalance(r.balanceRemaining)}
                       </span>
                     </td>
                     <td className="px-3 py-3">{statusBadge(r.status)}</td>
                     <td className="px-3 py-3">
                       <div className="flex items-center gap-1">
                         {!isTeacher && r.status === 'Unpaid' && (
-                          <button onClick={() => openPayment(r.studentId)} className="px-2 py-1 bg-primary text-primary-foreground rounded text-xs hover:bg-primary/90 transition-colors">Collect Fee</button>
+                          <button onClick={() => openPayment(r)} className="px-2 py-1 bg-primary text-primary-foreground rounded text-xs hover:bg-primary/90 transition-colors">Collect Fee</button>
                         )}
                         {!isTeacher && r.status === 'Partial' && (
-                          <button onClick={() => openPayment(r.studentId, true)} className="px-2 py-1 bg-warning text-warning-foreground rounded text-xs hover:bg-warning/90 transition-colors">Pay Balance</button>
+                          <button onClick={() => openPayment(r, true)} className="px-2 py-1 bg-warning text-warning-foreground rounded text-xs hover:bg-warning/90 transition-colors">Pay Balance</button>
                         )}
-                        {r.status === 'Advance' && (
-                          <span className="px-2 py-1 bg-primary/10 text-primary rounded text-xs">Advance</span>
+                        {!isTeacher && (
+                          <button onClick={() => openHistory(r)} title="Payment history" className="flex items-center gap-1 px-2 py-1 bg-muted text-muted-foreground rounded text-xs hover:bg-muted/80 transition-colors">
+                            <History size={12} /> History
+                          </button>
                         )}
                         {r.receiptNumber && (
-                          <button className="px-2 py-1 bg-muted text-muted-foreground rounded text-xs hover:bg-muted/80 transition-colors">Receipt</button>
-                        )}
-                        {isTeacher && !r.receiptNumber && (
-                          <span className="px-2 py-1 bg-muted text-muted-foreground rounded text-xs">View</span>
+                          <span className="px-2 py-1 text-muted-foreground text-xs" title="Receipt number">{r.receiptNumber}</span>
                         )}
                       </div>
                     </td>
@@ -756,12 +639,25 @@ const FeeCollection: React.FC = () => {
             </tbody>
           </table>
         </div>
+
+        {/* Pagination */}
+        <div className="flex items-center justify-between px-4 py-3 border-t border-border">
+          <p className="text-sm text-muted-foreground">
+            Showing {firstRowNumber}-{lastRowNumber} of {pagination.total} records
+            {pagination.totalPages > 1 && ` · Page ${pagination.page} of ${pagination.totalPages}`}
+          </p>
+          <div className="flex items-center gap-2">
+            <button aria-label="Previous page" disabled={!pagination.hasPrevPage || isFeesLoading} onClick={() => setPage(p => Math.max(1, p - 1))} className="p-1.5 border border-input rounded-lg hover:bg-muted disabled:opacity-40 transition-colors"><ChevronLeft size={16} /></button>
+            <button aria-label="Next page" disabled={!pagination.hasNextPage || isFeesLoading} onClick={() => setPage(p => p + 1)} className="p-1.5 border border-input rounded-lg hover:bg-muted disabled:opacity-40 transition-colors"><ChevronRight size={16} /></button>
+          </div>
+        </div>
       </div>
 
-      {/* Fee Structure Collapsible */}
+      {/* Fee Structure Collapsible (from the classes table and active students) */}
+      {!isTeacher && (
       <div className="bg-card rounded-xl shadow-sm border border-border overflow-hidden">
         <button onClick={() => setShowFeeStructure(!showFeeStructure)} className="w-full flex items-center justify-between px-4 py-3 text-sm font-semibold text-foreground hover:bg-muted/30 transition-colors">
-          Class Fee Structure 2026
+          Class Fee Structure
           {showFeeStructure ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
         </button>
         {showFeeStructure && (
@@ -769,20 +665,99 @@ const FeeCollection: React.FC = () => {
             <table className="w-full text-sm">
               <thead><tr className="border-b border-border">
                 <th className="text-left py-2 font-medium text-muted-foreground">Class</th>
-                <th className="text-right py-2 font-medium text-muted-foreground">Students</th>
+                <th className="text-right py-2 font-medium text-muted-foreground">Active Students</th>
                 <th className="text-right py-2 font-medium text-muted-foreground">Std Fee</th>
                 <th className="text-right py-2 font-medium text-muted-foreground">Avg After Discount</th>
               </tr></thead>
               <tbody>
-                {FEE_STRUCTURE_SUMMARY.map(f => (
-                  <tr key={f.cls} className="border-b border-border"><td className="py-2 text-foreground">{f.cls}</td><td className="py-2 text-right text-foreground">{f.students}</td><td className="py-2 text-right text-foreground">{formatRs(f.stdFee)}</td><td className="py-2 text-right text-primary font-medium">{formatRs(f.avgFee)}</td></tr>
+                {feeStructure.map(f => (
+                  <tr key={f.id} className="border-b border-border"><td className="py-2 text-foreground">{f.name}</td><td className="py-2 text-right text-foreground">{f.students}</td><td className="py-2 text-right text-foreground">{formatRs(f.stdFee)}</td><td className="py-2 text-right text-primary font-medium">{f.students ? formatRs(f.avgFee) : '—'}</td></tr>
                 ))}
-                <tr className="font-bold"><td className="py-2 text-foreground">Total</td><td className="py-2 text-right text-foreground">32</td><td colSpan={2} className="py-2 text-right text-primary">Expected: {formatRs(42000)}/month</td></tr>
+                <tr className="font-bold"><td className="py-2 text-foreground">Total</td><td className="py-2 text-right text-foreground">{feeStructureTotals.students}</td><td colSpan={2} className="py-2 text-right text-primary">Expected: {formatRs(feeStructureTotals.expected)}/month</td></tr>
               </tbody>
             </table>
           </div>
         )}
       </div>
+      )}
+
+      {/* Payment History Modal */}
+      {historyRow && (
+        <div className="fixed inset-0 bg-foreground/50 flex items-center justify-center z-50 p-4">
+          <div className="bg-card rounded-xl shadow-xl max-w-xl w-full p-6 animate-fade-in max-h-[90vh] overflow-auto">
+            <div className="flex items-center justify-between mb-1">
+              <h3 className="text-lg font-bold text-foreground">Payment History</h3>
+              <button onClick={() => setHistoryRow(null)} className="p-1 hover:bg-muted rounded-lg"><X size={20} /></button>
+            </div>
+            <p className="text-sm text-muted-foreground mb-4">
+              {historyRow.studentName ?? ''} — {historyRow.month} {historyRow.year} · Total due {formatRs(historyRow.totalDue)} · Paid {formatRs(historyRow.paidAmount)} · Balance {formatBalance(historyRow.balanceRemaining)}
+            </p>
+
+            {historyError && (
+              <div role="alert" className="bg-destructive/10 border border-destructive/30 text-destructive rounded-lg px-3 py-2 text-sm mb-3">{historyError}</div>
+            )}
+
+            {isHistoryLoading ? (
+              <p className="text-sm text-muted-foreground py-6 text-center">Loading payments...</p>
+            ) : payments.length === 0 ? (
+              <p className="text-sm text-muted-foreground py-6 text-center">No payments recorded for this month.</p>
+            ) : (
+              <div className="space-y-2">
+                {payments.map(p => (
+                  <div key={p.id} className={`rounded-lg border p-3 text-sm ${p.voided_at ? 'border-border bg-muted/40 opacity-70' : 'border-border'}`}>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className={`font-semibold ${p.voided_at ? 'line-through text-muted-foreground' : 'text-foreground'}`}>{formatRs(Number(p.amount) || 0)}</span>
+                      <span className="text-xs text-muted-foreground">{formatDate(p.paid_on)}{p.payment_method ? ` · ${p.payment_method}` : ''}</span>
+                    </div>
+                    {p.recorded_by_name && <p className="text-xs text-muted-foreground mt-1">Recorded by {p.recorded_by_name}</p>}
+                    {p.notes && <p className="text-xs text-muted-foreground">{p.notes}</p>}
+                    {p.voided_at ? (
+                      <p className="text-xs text-destructive mt-1">Voided {formatDate(p.voided_at)}{p.void_reason ? ` — ${p.void_reason}` : ''}</p>
+                    ) : isAdmin && voidTarget?.id !== p.id && (
+                      <button onClick={() => { setVoidTarget(p); setVoidReason(''); }} className="mt-2 px-2 py-1 text-xs rounded bg-destructive/10 text-destructive hover:bg-destructive/20 transition-colors">Void payment</button>
+                    )}
+                    {voidTarget?.id === p.id && (
+                      <div className="mt-2 space-y-2">
+                        <input
+                          value={voidReason}
+                          onChange={e => setVoidReason(e.target.value)}
+                          placeholder="Reason (required), e.g. entered twice by mistake"
+                          className="w-full px-3 py-2 border border-input rounded-lg text-sm bg-card focus:ring-2 focus:ring-primary outline-none"
+                        />
+                        <div className="flex gap-2">
+                          <button onClick={() => setVoidTarget(null)} className="px-3 py-1.5 text-xs rounded bg-muted text-foreground hover:bg-muted/80">Cancel</button>
+                          <button onClick={confirmVoid} disabled={!voidReason.trim() || isHistoryBusy} className="px-3 py-1.5 text-xs rounded bg-destructive text-destructive-foreground hover:bg-destructive/90 disabled:opacity-40">
+                            {isHistoryBusy ? 'Voiding...' : 'Confirm void'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <p className="text-xs text-muted-foreground mt-4">
+              Voided payments stay in the history. Voiding or deleting recalculates this student's later months automatically.
+            </p>
+
+            {isAdmin && (
+              <div className="mt-4 pt-4 border-t border-border flex items-center justify-between gap-3">
+                <p className="text-xs text-muted-foreground">
+                  {activePayments.length > 0 ? 'To delete this fee record, void its payments first.' : 'This record has no active payments and can be deleted.'}
+                </p>
+                <button
+                  onClick={deleteFeeRecord}
+                  disabled={activePayments.length > 0 || isHistoryBusy || isHistoryLoading}
+                  className="px-3 py-1.5 text-xs rounded bg-destructive text-destructive-foreground hover:bg-destructive/90 disabled:opacity-40 whitespace-nowrap"
+                >
+                  Delete record
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Payment Modal */}
       {showPaymentModal && (
@@ -806,9 +781,7 @@ const FeeCollection: React.FC = () => {
                 >
                   <option value="">All Classes</option>
                   {classes.map(c => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
+                    <option key={c.id} value={c.id}>{c.name}</option>
                   ))}
                 </select>
               </div>
@@ -823,7 +796,7 @@ const FeeCollection: React.FC = () => {
                 <label className="text-sm font-medium text-foreground">Student <span className="text-muted-foreground font-normal">({filteredPaymentStudents.length} found)</span></label>
                 <select value={paymentStudentId} onChange={e => setPaymentStudentId(e.target.value)} className="w-full px-3 py-2 border border-input rounded-lg text-sm bg-card focus:ring-2 focus:ring-primary outline-none mt-1">
                   <option value="">Select Student</option>
-                  {filteredPaymentStudents.map(s => <option key={s.id} value={s.id}>{s.fullName} — {classes.find(c => String(c.id) === String(s.class_id))?.name || s.studentClass}</option>)}
+                  {filteredPaymentStudents.map(s => <option key={s.id} value={s.id}>{s.fullName} — {classNameById.get(String(s.class_id)) || s.studentClass}</option>)}
                 </select>
               </div>
 
@@ -837,18 +810,30 @@ const FeeCollection: React.FC = () => {
                 <div>
                   <label className="text-sm font-medium text-foreground">Year</label>
                   <select value={paymentYear} onChange={e => setPaymentYear(parseInt(e.target.value))} className="w-full px-3 py-2 border border-input rounded-lg text-sm bg-card focus:ring-2 focus:ring-primary outline-none mt-1">
-                    <option>2024</option><option>2025</option><option>2026</option>
+                    {YEAR_OPTIONS.map(y => <option key={y} value={y}>{y}</option>)}
                   </select>
                 </div>
               </div>
 
               {selectedStudent && (
                 <div className="bg-primary/5 border border-primary/20 rounded-lg p-4 text-sm space-y-1">
-                  <p className="font-semibold text-foreground">{selectedStudent.fullName} — {classes.find(c => String(c.id) === String(selectedStudent.class_id))?.name || selectedStudent.studentClass}</p>
+                  <p className="font-semibold text-foreground">{selectedStudent.fullName} — {classNameById.get(String(selectedStudent.class_id)) || selectedStudent.studentClass}</p>
                   <p className="text-muted-foreground">Father: {selectedStudent.fatherName}</p>
-                  <p className="text-muted-foreground">Monthly Fee: <span className="text-primary font-medium">{formatRs(selectedStudent.discountedFee)}</span></p>
-                  <p className="text-muted-foreground">Previous Balance: <span className={existingRecord?.prevBalance ? 'text-warning font-medium' : ''}>{formatRs(existingRecord?.prevBalance || 0)}</span></p>
-                  <p className="font-medium text-foreground">Total Due: {formatRs(totalDue)}</p>
+                  {isExistingLoading ? (
+                    <p className="text-muted-foreground">Loading {paymentMonth} record...</p>
+                  ) : existingRecord ? (
+                    <>
+                      <p className="text-muted-foreground">Monthly Fee: <span className="text-primary font-medium">{formatRs(existingRecord.monthlyFee)}</span></p>
+                      <p className="text-muted-foreground">Previous Balance: <span className={existingRecord.prevBalance > 0 ? 'text-warning font-medium' : existingRecord.prevBalance < 0 ? 'text-primary font-medium' : ''}>{formatBalance(existingRecord.prevBalance)}</span></p>
+                      <p className="text-muted-foreground">Already Paid: {formatRs(alreadyPaid)}</p>
+                      <p className="font-medium text-foreground">Total Due: {formatRs(totalDue)}</p>
+                    </>
+                  ) : (
+                    <>
+                      <p className="text-muted-foreground">Monthly Fee: <span className="text-primary font-medium">{formatRs(selectedStudent.discountedFee)}</span></p>
+                      <p className="text-muted-foreground">No {paymentMonth} {paymentYear} record yet — any balance from earlier months is added when saved.</p>
+                    </>
+                  )}
                 </div>
               )}
 
@@ -856,7 +841,7 @@ const FeeCollection: React.FC = () => {
                 <label className="text-sm font-medium text-foreground">Additional Charges (Rs.)</label>
                 <input
                   type="number"
-                  value={paymentAdditionalCharges as any}
+                  value={paymentAdditionalCharges}
                   onChange={e => setPaymentAdditionalCharges(e.target.value === '' ? '' : Number(e.target.value))}
                   className="w-full px-3 py-2 border border-input rounded-lg text-sm bg-card focus:ring-2 focus:ring-primary outline-none mt-1"
                   placeholder="0"
@@ -871,15 +856,16 @@ const FeeCollection: React.FC = () => {
               {selectedStudent && payingNow > 0 && (
                 <div className="bg-muted rounded-lg p-4 text-sm space-y-1">
                   <div className="flex justify-between"><span className="text-muted-foreground">Total Due:</span><span className="text-foreground">{formatRs(totalDue)}</span></div>
+                  {alreadyPaid > 0 && <div className="flex justify-between"><span className="text-muted-foreground">Already Paid:</span><span className="text-foreground">{formatRs(alreadyPaid)}</span></div>}
                   <div className="flex justify-between"><span className="text-muted-foreground">Paying Now:</span><span className="text-foreground font-medium">{formatRs(payingNow)}</span></div>
                   <div className="flex justify-between border-t border-border pt-1 mt-1">
-                    <span className="text-muted-foreground">{balanceAfter > 0 ? 'Balance After:' : balanceAfter < 0 ? 'Advance Credit:' : 'Balance After:'}</span>
+                    <span className="text-muted-foreground">{balanceAfter < 0 ? 'Advance Credit:' : 'Balance After:'}</span>
                     <span className={`font-bold ${balanceAfter > 0 ? 'text-destructive' : balanceAfter < 0 ? 'text-primary' : 'text-success'}`}>
                       {balanceAfter > 0 ? formatRs(balanceAfter) : balanceAfter < 0 ? formatRs(Math.abs(balanceAfter)) : `${formatRs(0)} — Fully Paid`}
                     </span>
                   </div>
                   <p className={`text-xs font-medium ${balanceAfter > 0 ? 'text-warning' : balanceAfter < 0 ? 'text-primary' : 'text-success'}`}>
-                    {balanceAfter > 0 ? 'Partial Payment' : balanceAfter < 0 ? 'Advance Payment' : 'Full Payment'}
+                    {balanceAfter > 0 ? 'Partial Payment' : balanceAfter < 0 ? 'Advance Payment — credit carries to next month' : 'Full Payment'}
                   </p>
                 </div>
               )}
@@ -902,9 +888,17 @@ const FeeCollection: React.FC = () => {
                 <textarea value={paymentNotes} onChange={e => setPaymentNotes(e.target.value)} className="w-full px-3 py-2 border border-input rounded-lg text-sm bg-card focus:ring-2 focus:ring-primary outline-none mt-1 resize-none" rows={2} placeholder="e.g. Will pay remaining next week" />
               </div>
 
+              {paymentError && (
+                <div role="alert" className="bg-destructive/10 border border-destructive/30 text-destructive rounded-lg px-3 py-2 text-sm">
+                  {paymentError}
+                </div>
+              )}
+
               <div className="flex gap-3 pt-2">
                 <button onClick={() => setShowPaymentModal(false)} className="flex-1 px-4 py-2.5 bg-muted text-foreground rounded-lg text-sm hover:bg-muted/80 transition-colors">Cancel</button>
-                <button onClick={savePayment} disabled={!paymentStudentId || payingNow <= 0} className="flex-1 px-4 py-2.5 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors disabled:opacity-40">Save Payment</button>
+                <button onClick={savePayment} disabled={!paymentStudentId || payingNow <= 0 || isSaving || isExistingLoading} className="flex-1 px-4 py-2.5 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors disabled:opacity-40">
+                  {isSaving ? 'Saving...' : 'Save Payment'}
+                </button>
               </div>
             </div>
           </div>
@@ -922,8 +916,8 @@ const FeeCollection: React.FC = () => {
             <div className="bg-muted rounded-lg p-4 text-sm space-y-2 mb-4">
               <p><span className="text-muted-foreground">Student:</span> <span className="font-medium text-foreground">{lastReceipt.name}</span></p>
               <p><span className="text-muted-foreground">Amount Paid:</span> <span className="font-bold text-primary">{formatRs(lastReceipt.amount)}</span></p>
-              <p><span className="text-muted-foreground">Balance Due:</span> <span className={`font-medium ${lastReceipt.balance > 0 ? 'text-destructive' : 'text-success'}`}>{formatRs(lastReceipt.balance)}</span></p>
-              <p><span className="text-muted-foreground">Receipt:</span> <span className="font-medium text-foreground">{lastReceipt.receipt}</span></p>
+              <p><span className="text-muted-foreground">{lastReceipt.balance < 0 ? 'Advance Credit:' : 'Balance Due:'}</span> <span className={`font-medium ${lastReceipt.balance > 0 ? 'text-destructive' : lastReceipt.balance < 0 ? 'text-primary' : 'text-success'}`}>{formatRs(Math.abs(lastReceipt.balance))}</span></p>
+              {lastReceipt.receipt && <p><span className="text-muted-foreground">Receipt:</span> <span className="font-medium text-foreground">{lastReceipt.receipt}</span></p>}
             </div>
             <div className="flex gap-3">
               <button className="flex-1 px-4 py-2.5 bg-muted text-foreground rounded-lg text-sm hover:bg-muted/80 transition-colors">Print Receipt</button>

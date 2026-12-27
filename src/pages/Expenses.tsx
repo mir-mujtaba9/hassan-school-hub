@@ -12,6 +12,7 @@ import { TrendingDown, Calendar, BarChart3, Hash, Pencil, Trash2 } from 'lucide-
 import { useAppContext } from '@/context/AppContext';
 import { EXPENSE_CATEGORIES, PAYMENT_METHODS, Expense } from '@/data/staff';
 import { formatRs, formatDate, MONTHS } from '@/data/students';
+import { NETWORK_ERROR } from '@/lib/api';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL;
 
@@ -145,7 +146,7 @@ const Expenses = () => {
 
       setServerFilteredExpenses(mapped);
     } catch {
-      setApiError('Unable to fetch filtered expenses. Showing local results.');
+      setApiError('Unable to fetch filtered expenses from the server. The list below may be incomplete.');
     } finally {
       setIsFilterLoading(false);
     }
@@ -218,22 +219,10 @@ const Expenses = () => {
       setEditOpen(false);
       return;
     } catch {
-      // Fallback to local update if backend is unavailable
+      setApiError(NETWORK_ERROR);
     } finally {
       setIsSubmitting(false);
     }
-
-    const data: Expense = {
-      id: isEdit && current ? current.id : `e${Date.now()}`,
-      date: form.date, category: form.category, description: form.description, amount: Number(form.amount),
-      paymentMethod: form.paymentMethod, paidTo: form.paidTo, receiptRef: form.receiptRef, recordedBy: form.recordedBy, notes: form.notes,
-    };
-    if (isEdit && current) {
-      setExpenses(prev => prev.map(e => e.id === current.id ? data : e));
-    } else {
-      setExpenses(prev => [...prev, data]);
-    }
-    setAddOpen(false); setEditOpen(false);
   };
 
   const confirmDelete = async () => {
@@ -271,13 +260,10 @@ const Expenses = () => {
       setDeleteOpen(false);
       return;
     } catch {
-      // Fallback to local delete if backend is unavailable
+      setApiError(NETWORK_ERROR);
     } finally {
       setIsSubmitting(false);
     }
-
-    setExpenses(prev => prev.filter(e => e.id !== current.id));
-    setDeleteOpen(false);
   };
 
   const resetFilters = () => {
@@ -302,7 +288,7 @@ const Expenses = () => {
       <div><Label>Category *</Label>
         <Select value={form.category} onValueChange={v => setForm(p => ({ ...p, category: v }))}>
           <SelectTrigger><SelectValue placeholder="Select category" /></SelectTrigger>
-          <SelectContent>{EXPENSE_CATEGORIES.map(c => <SelectItem key={c} value={c}>{c}</SelectItem>)}</SelectContent>
+          <SelectContent>{EXPENSE_CATEGORIES.filter(c => c !== 'Salary' || form.category === 'Salary').map(c => <SelectItem key={c} value={c}>{c}</SelectItem>)}</SelectContent>
         </Select>
       </div>
       <div><Label>Description *</Label><Input value={form.description} onChange={e => setForm(p => ({ ...p, description: e.target.value }))} /></div>
