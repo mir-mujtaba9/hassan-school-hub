@@ -1,14 +1,12 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
-import { Student, FeeRecord, initialStudents, initialFeeRecords } from '@/data/students';
-import { StaffMember, SalaryRecord, Expense, STAFF_ROLES, initialStaff, initialSalaryRecords, initialExpenses } from '@/data/staff';
+import { Student } from '@/data/students';
+import { StaffMember, SalaryRecord, Expense, STAFF_ROLES } from '@/data/staff';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL;
 
 interface AppContextType {
   students: Student[];
   setStudents: React.Dispatch<React.SetStateAction<Student[]>>;
-  feeRecords: FeeRecord[];
-  setFeeRecords: React.Dispatch<React.SetStateAction<FeeRecord[]>>;
   isLoggedIn: boolean;
   setIsLoggedIn: React.Dispatch<React.SetStateAction<boolean>>;
   userId: string | null;
@@ -34,21 +32,20 @@ interface AppContextType {
 const AppContext = createContext<AppContextType | null>(null);
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [students, setStudents] = useState<Student[]>(initialStudents);
-  const [feeRecords, setFeeRecords] = useState<FeeRecord[]>(initialFeeRecords);
+  const [students, setStudents] = useState<Student[]>([]);
   const [isLoggedIn, setIsLoggedIn] = useState(false);
   const [userId, setUserId] = useState<string | null>(null);
   const [userEmail, setUserEmail] = useState('');
   const [userRole, setUserRole] = useState('admin');
-  const [userName, setUserName] = useState('Muhammad Hassan');
+  const [userName, setUserName] = useState('');
    const [authToken, setAuthToken] = useState<string | null>(() => {
      if (typeof window === 'undefined') return null;
      return localStorage.getItem('authToken');
    });
-  const [staff, setStaff] = useState<StaffMember[]>(initialStaff);
+  const [staff, setStaff] = useState<StaffMember[]>([]);
   const [staffRoles, setStaffRoles] = useState<string[]>(STAFF_ROLES);
-  const [salaryRecords, setSalaryRecords] = useState<SalaryRecord[]>(initialSalaryRecords);
-  const [expenses, setExpenses] = useState<Expense[]>(initialExpenses);
+  const [salaryRecords, setSalaryRecords] = useState<SalaryRecord[]>([]);
+  const [expenses, setExpenses] = useState<Expense[]>([]);
 
    useEffect(() => {
      if (typeof window === 'undefined') return;
@@ -57,6 +54,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
      } else {
        localStorage.removeItem('authToken');
      }
+     // A new sign-in (or sign-out) must never show the previous user's data.
+     setStudents([]);
+     setStaff([]);
+     setSalaryRecords([]);
+     setExpenses([]);
    }, [authToken]);
 
   useEffect(() => {
@@ -189,7 +191,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setStudents(mapped);
       } catch (err: any) {
         if (err?.name === 'AbortError') return;
-        // keep initial demo data on failure
+        // leave the list empty on failure
       }
     };
 
@@ -252,7 +254,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         setStaff(mapped);
       } catch {
-        // If backend is unavailable, keep initial demo data
+        // leave the list empty if the backend is unavailable
       }
     };
 
@@ -318,7 +320,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         setSalaryRecords(mapped);
       } catch {
-        // If backend is unavailable, keep initial demo data
+        // leave the list empty if the backend is unavailable
       }
     };
 
@@ -362,85 +364,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         setExpenses(mapped);
       } catch {
-        // If backend is unavailable, keep initial demo data
+        // leave the list empty if the backend is unavailable
       }
     };
 
     loadExpensesFromApi();
   }, [authToken]);
 
-  useEffect(() => {
-    const loadFeesFromApi = async () => {
-      try {
-        const headers: HeadersInit = {};
-        if (authToken) {
-          headers['Authorization'] = `Bearer ${authToken}`;
-        }
-
-        const response = await fetch(`${API_BASE_URL}/fees`, { headers });
-        if (!response.ok) return;
-
-        const data = await response.json();
-        const list = Array.isArray(data)
-          ? data
-          : Array.isArray((data as any)?.fees)
-          ? (data as any).fees
-          : Array.isArray((data as any)?.data?.fees)
-          ? (data as any).data.fees
-          : Array.isArray((data as any)?.data)
-          ? (data as any).data
-          : (data as any)?.fee
-          ? [(data as any).fee]
-          : [];
-
-        if (!Array.isArray(list)) return;
-
-        const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
-
-        const mapped: FeeRecord[] = list.map((item: any) => {
-          const id = String(item.id ?? item._id ?? `f-${Date.now()}`);
-          const studentId = String(item.student_id ?? item.studentId ?? '');
-          const monthVal = item.month ?? item.month_num ?? 3;
-          const monthName = typeof monthVal === 'number' ? (MONTHS[monthVal - 1] ?? 'Unknown') : monthVal;
-          const year = Number(item.year ?? 2025);
-          const monthlyFee = Number(item.monthly_fee ?? item.monthlyFee ?? 0);
-          const prevBalance = Number(item.prev_balance ?? item.prevBalance ?? 0);
-          const additionalCharges = Number(item.additional_charges ?? item.additionalCharges ?? 0) || 0;
-          const totalDue = Number(item.total_due ?? item.totalDue ?? monthlyFee + prevBalance + additionalCharges);
-          const paidAmount = Number(item.paid_amount ?? item.paidAmount ?? 0);
-          const balanceRemaining = Number(item.balance_remaining ?? item.balanceRemaining ?? Math.max(0, totalDue - paidAmount));
-          const status = (item.status ?? 'Unpaid') as FeeRecord['status'];
-
-          return {
-            id,
-            studentId,
-            month: monthName,
-            year,
-            monthlyFee,
-            additionalCharges,
-            prevBalance,
-            totalDue,
-            paidAmount,
-            balanceRemaining,
-            status,
-            paymentDate: item.payment_date ?? item.paymentDate,
-            paymentMethod: item.payment_method ?? item.paymentMethod,
-            receiptNumber: item.receipt_number ?? item.receiptNumber,
-            notes: item.notes,
-          };
-        });
-
-        setFeeRecords(mapped);
-      } catch {
-        // If backend is unavailable, keep initial demo data
-      }
-    };
-
-    loadFeesFromApi();
-  }, [authToken]);
-
   return (
-    <AppContext.Provider value={{ students, setStudents, feeRecords, setFeeRecords, isLoggedIn, setIsLoggedIn, userId, setUserId, userEmail, setUserEmail, userRole, setUserRole, userName, setUserName, authToken, setAuthToken, staff, setStaff, staffRoles, setStaffRoles, salaryRecords, setSalaryRecords, expenses, setExpenses }}>
+    <AppContext.Provider value={{ students, setStudents, isLoggedIn, setIsLoggedIn, userId, setUserId, userEmail, setUserEmail, userRole, setUserRole, userName, setUserName, authToken, setAuthToken, staff, setStaff, staffRoles, setStaffRoles, salaryRecords, setSalaryRecords, expenses, setExpenses }}>
       {children}
     </AppContext.Provider>
   );

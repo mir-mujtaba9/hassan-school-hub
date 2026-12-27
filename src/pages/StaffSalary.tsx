@@ -9,6 +9,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription } from '@/components/ui/dialog';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Users, CheckCircle, Clock, DollarSign, Pencil, Trash2, Receipt } from 'lucide-react';
+import { toast } from '@/hooks/use-toast';
+import { NETWORK_ERROR } from '@/lib/api';
 import { useAppContext } from '@/context/AppContext';
 import { PAYMENT_METHODS, generateSalaryReceipt, StaffMember, SalaryRecord } from '@/data/staff';
 import { formatRs, formatDate, MONTHS } from '@/data/students';
@@ -28,7 +30,11 @@ const StaffSalary = () => {
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [successOpen, setSuccessOpen] = useState(false);
   const [inactiveOpen, setInactiveOpen] = useState(false);
-  const [apiError, setApiError] = useState<string | null>(null);
+  const [apiError, setApiErrorState] = useState<string | null>(null);
+  const setApiError = (message: string | null) => {
+    setApiErrorState(message);
+    if (message) toast({ variant: 'destructive', title: 'Not saved', description: message });
+  };
 
   const [currentStaff, setCurrentStaff] = useState<StaffMember | null>(null);
   const [currentReceipt, setCurrentReceipt] = useState<SalaryRecord | null>(null);
@@ -153,30 +159,7 @@ const StaffSalary = () => {
       setAddOpen(false);
       setEditOpen(false);
     } catch {
-      // Fallback to local update if backend is unavailable
-      const fallback: StaffMember = {
-        id: isEdit && currentStaff ? currentStaff.id : `s${Date.now()}`,
-        fullName: form.fullName,
-        fatherName: form.fatherName,
-        role: form.role,
-        gender: form.gender,
-        monthlySalary: Number(form.monthlySalary),
-        joinDate: form.joinDate,
-        phone: form.phone,
-        cnic: form.cnic,
-        dateOfBirth: form.dateOfBirth,
-        qualification: form.qualification,
-        address: form.address,
-        notes: form.notes,
-        status: isEdit && currentStaff ? currentStaff.status : 'Active',
-      };
-      if (isEdit && currentStaff) {
-        setStaff(prev => prev.map(s => (s.id === currentStaff.id ? fallback : s)));
-      } else {
-        setStaff(prev => [...prev, fallback]);
-      }
-      setAddOpen(false);
-      setEditOpen(false);
+      setApiError(NETWORK_ERROR);
     }
   };
 
@@ -265,24 +248,7 @@ const StaffSalary = () => {
       setSuccessData({ name: currentStaff.fullName, month: `${createdRecord.month} ${createdRecord.year}`, amount: createdRecord.amount, receipt });
       setSuccessOpen(true);
     } catch {
-      // Fallback to local record if backend is unavailable
-      const receipt = generateSalaryReceipt();
-      const record: SalaryRecord = {
-        id: `sal${Date.now()}`,
-        staffId: currentStaff.id,
-        month: payForm.month,
-        year: Number(payForm.year),
-        amount: Number(payForm.amount),
-        status: 'Paid',
-        paymentDate: payForm.paymentDate,
-        paymentMethod: payForm.paymentMethod,
-        receiptNumber: receipt,
-        notes: payForm.notes,
-      };
-      setSalaryRecords(prev => [...prev, record]);
-      setPayOpen(false);
-      setSuccessData({ name: currentStaff.fullName, month: `${payForm.month} ${payForm.year}`, amount: Number(payForm.amount), receipt });
-      setSuccessOpen(true);
+      setApiError(NETWORK_ERROR);
     }
   };
 
@@ -306,7 +272,7 @@ const StaffSalary = () => {
       });
 
       if (!response.ok) {
-        let message = 'Failed to delete staff member';
+        let message = 'Failed to update staff status';
         try {
           const errData = await response.json();
           if (typeof errData?.error === 'string') message = errData.error;
@@ -317,13 +283,15 @@ const StaffSalary = () => {
         setApiError(message);
         return;
       }
+      const result = await response.json().catch(() => ({} as Record<string, unknown>));
+      const updated = (result as { staff?: { inactive_date?: string; inactive_reason?: string } }).staff;
+      setStaff(prev => prev.map(s => s.id === currentStaff.id
+        ? { ...s, status: 'Inactive' as const, inactiveDate: updated?.inactive_date ?? new Date().toISOString().split('T')[0], inactiveReason: updated?.inactive_reason ?? s.inactiveReason }
+        : s));
+      setDeleteOpen(false);
     } catch {
-      // Fall back to local delete if backend is unavailable
+      setApiError(NETWORK_ERROR);
     }
-
-    setStaff(prev => prev.filter(s => s.id !== currentStaff.id));
-    setSalaryRecords(prev => prev.filter(r => r.staffId !== currentStaff.id));
-    setDeleteOpen(false);
   };
 
   const handleMarkInactive = () => {
@@ -373,12 +341,8 @@ const StaffSalary = () => {
       setEditOpen(false);
       return;
     } catch {
-      // Fall back to local deactivate if backend is unavailable
+      setApiError(NETWORK_ERROR);
     }
-
-    setStaff(prev => prev.map(s => s.id === currentStaff.id ? { ...s, status: 'Inactive' as const, inactiveDate: inactiveForm.date, inactiveReason: inactiveForm.reason } : s));
-    setInactiveOpen(false);
-    setEditOpen(false);
   };
 
   const stats = [
@@ -427,7 +391,7 @@ const StaffSalary = () => {
           </Select>
           <Select value={String(selectedYear)} onValueChange={v => setSelectedYear(Number(v))}>
             <SelectTrigger className="w-[100px]"><SelectValue /></SelectTrigger>
-            <SelectContent>{[2024, 2025, 2026].map(y => <SelectItem key={y} value={String(y)}>{y}</SelectItem>)}</SelectContent>
+            <SelectContent>{Array.from({ length: 5 }, (_, i) => new Date().getFullYear() - 3 + i).map(y => <SelectItem key={y} value={String(y)}>{y}</SelectItem>)}</SelectContent>
           </Select>
           <Button onClick={handleAdd} className="bg-teal text-teal-foreground hover:bg-teal/90">+ Add Staff</Button>
         </div>
@@ -481,7 +445,7 @@ const StaffSalary = () => {
                           <Button size="sm" onClick={() => handlePay(s)} className="bg-teal text-teal-foreground hover:bg-teal/90 text-xs">Pay Salary</Button>
                         )}
                         <Button variant="ghost" size="sm" onClick={() => handleEdit(s)} className="text-muted-foreground"><Pencil size={16} /></Button>
-                        <Button variant="ghost" size="sm" onClick={() => handleDelete(s)} className="text-destructive"><Trash2 size={16} /></Button>
+                        <Button variant="ghost" size="sm" onClick={() => handleDelete(s)} className="text-destructive" title="Mark as Inactive"><Trash2 size={16} /></Button>
                       </div>
                     </TableCell>
                   </TableRow>
@@ -618,10 +582,10 @@ const StaffSalary = () => {
       {/* Delete */}
       <Dialog open={deleteOpen} onOpenChange={setDeleteOpen}>
         <DialogContent>
-          <DialogHeader><DialogTitle>Confirm Delete</DialogTitle><DialogDescription>This action cannot be undone.</DialogDescription></DialogHeader>
-          <p className="text-sm">Are you sure you want to remove <strong>{currentStaff?.fullName}</strong>?</p>
-          <p className="text-sm text-muted-foreground">All salary records for this staff will be deleted.</p>
-          <DialogFooter><Button variant="outline" onClick={() => setDeleteOpen(false)}>Cancel</Button><Button variant="destructive" onClick={confirmDelete}>Yes, Remove</Button></DialogFooter>
+          <DialogHeader><DialogTitle>Mark Staff as Inactive?</DialogTitle><DialogDescription>They will be removed from the active staff list.</DialogDescription></DialogHeader>
+          <p className="text-sm"><strong>{currentStaff?.fullName}</strong> will be marked as Inactive from today.</p>
+          <p className="text-sm text-muted-foreground">Their salary history is kept and no new salaries will be generated for them. To record a specific date and reason, use "Mark as Inactive" in the edit form instead.</p>
+          <DialogFooter><Button variant="outline" onClick={() => setDeleteOpen(false)}>Cancel</Button><Button variant="destructive" onClick={confirmDelete}>Mark Inactive</Button></DialogFooter>
         </DialogContent>
       </Dialog>
     </div>
